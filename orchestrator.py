@@ -63,6 +63,43 @@ class UnitStatus(str, Enum):
     OFFLINE = "offline"
 
 
+class SpeedTier(str, Enum):
+    """Hardware speed tiers. Units only pipeline within the same tier."""
+    A = "A"   # Datacenter:   100+ TFLOPS (H100, A100)        < 5ms/token
+    B = "B"   # Prosumer:     20-100 TFLOPS (4090, 3090, A6000) < 50ms/token
+    C = "C"   # Consumer:     5-20 TFLOPS (3060, Mac GPU)       < 200ms/token
+    D = "D"   # CPU/low-end:  <5 TFLOPS (CPUs, laptops)        batch only
+
+
+def classify_speed_tier(tflops: float) -> SpeedTier:
+    """Assign a speed tier based on measured TFLOPS."""
+    if tflops >= 100:
+        return SpeedTier.A
+    elif tflops >= 20:
+        return SpeedTier.B
+    elif tflops >= 5:
+        return SpeedTier.C
+    else:
+        return SpeedTier.D
+
+
+# Which tiers can pipeline together (max ~4x speed difference within group)
+COMPATIBLE_TIERS: Dict[SpeedTier, Set[SpeedTier]] = {
+    SpeedTier.A: {SpeedTier.A},                      # datacenter only with datacenter
+    SpeedTier.B: {SpeedTier.B, SpeedTier.C},          # prosumer can mix with consumer
+    SpeedTier.C: {SpeedTier.B, SpeedTier.C},          # consumer can mix with prosumer
+    SpeedTier.D: {SpeedTier.D},                       # CPU only with CPU (or batch jobs)
+}
+
+# Tier-specific user pricing multipliers
+TIER_PRICE_MULT: Dict[SpeedTier, float] = {
+    SpeedTier.A: 1.5,   # premium for low latency
+    SpeedTier.B: 1.0,   # baseline
+    SpeedTier.C: 0.7,   # discount for slower
+    SpeedTier.D: 0.3,   # cheap batch compute
+}
+
+
 @dataclass
 class ComputeUnit:
     """A single compute provider (one GPU or CPU pool)."""
@@ -71,6 +108,7 @@ class ComputeUnit:
     tflops: float                    # measured, not advertised
     memory_gb: float                 # available VRAM or RAM
     memory_used_gb: float = 0.0
+    speed_tier: SpeedTier = SpeedTier.D
     status: UnitStatus = UnitStatus.ONLINE
     address: str = ""                # host:port for gRPC
     region: str = ""                 # geographic region
@@ -258,8 +296,9 @@ class PricingEngine:
 
     # ── User-facing pricing ──
 
-    def price_per_tflop_hour(self, priority: str = "balanced") -> float:
-        """What the user pays per TFLOP-hour."""
+    def price_per_tflop_hour(self, priority: str = "balanced",
+                              tier: SpeedTier = SpeedTier.B) -> float:
+        """What the user pays per TFLOP-hour, adjusted by tier and demand."""
         base = {
             "cost": self.config.spot_price_per_tflop_hr,
             "spot": self.config.spot_price_per_tflop_hr,
@@ -268,7 +307,8 @@ class PricingEngine:
             "speed": self.config.priority_price_per_tflop_hr,
             "priority": self.config.priority_price_per_tflop_hr,
         }.get(priority, self.config.ondemand_price_per_tflop_hr)
-        return base * self.demand_multiplier
+        tier_mult = TIER_PRICE_MULT.get(tier, 1.0)
+        return base * self.demand_multiplier * tier_mult
 
     def estimate_cost(self, tflops_needed: float, duration_hours: float,
                       priority: str = "balanced") -> float:
@@ -397,8 +437,13 @@ class PipelinePlanner:
         self.max_bottleneck_ratio = max_bottleneck_ratio
 
     def plan(self, model: ModelSpec, units: List[ComputeUnit],
-             priority: str = "balanced") -> Optional[Pipeline]:
-        """Create an optimal pipeline for the given model and available units."""
+             priority: str = "balanced",
+             requested_tier: Optional[SpeedTier] = None) -> Optional[Pipeline]:
+        """Create an optimal pipeline for the given model and available units.
+
+        Units are filtered by speed tier compatibility — a 4090 will never
+        pipeline with a laptop CPU, preventing bottleneck disasters.
+        """
 
         if not units:
             return None
@@ -412,10 +457,31 @@ class PipelinePlanner:
         # Step 2: Sort by TFLOPS (descending) — prefer fast units
         available.sort(key=lambda u: u.tflops, reverse=True)
 
+        # Step 2.5: Filter by speed tier compatibility
+        # If user requested a specific tier, use only that tier's compatible set
+        # Otherwise, use the fastest available unit's tier
+        if requested_tier:
+            anchor_tier = requested_tier
+        else:
+            anchor_tier = available[0].speed_tier
+
+        compatible = COMPATIBLE_TIERS.get(anchor_tier, {anchor_tier})
+        tier_filtered = [u for u in available if u.speed_tier in compatible]
+
+        if not tier_filtered:
+            log.warning(f"No units available in tier {anchor_tier.value} "
+                        f"(compatible: {[t.value for t in compatible]})")
+            # Fall back to any available unit
+            tier_filtered = available
+
+        log.info(f"Pipeline tier: {anchor_tier.value} — "
+                 f"{len(tier_filtered)} compatible units "
+                 f"({sum(u.tflops for u in tier_filtered):.0f} TFLOPS)")
+
         # Step 3: Select units that fit within latency budget
         # Start with the fastest unit, add nearby units
-        selected = [available[0]]
-        for unit in available[1:]:
+        selected = [tier_filtered[0]]
+        for unit in tier_filtered[1:]:
             # Check latency to all selected units
             max_lat = max(
                 (unit.latency_ms.get(s.unit_id, 999) for s in selected),
@@ -669,10 +735,11 @@ class Orchestrator:
     def register_unit(self, unit: ComputeUnit) -> str:
         """Register a new compute unit."""
         unit.last_heartbeat = time.time()
+        unit.speed_tier = classify_speed_tier(unit.tflops)
         self.units[unit.unit_id] = unit
         log.info(f"Registered {unit.device_type.value} unit {unit.unit_id}: "
-                 f"{unit.tflops:.1f} TFLOPS, {unit.memory_gb:.1f}GB "
-                 f"({unit.address})")
+                 f"{unit.tflops:.1f} TFLOPS, {unit.memory_gb:.1f}GB, "
+                 f"Tier {unit.speed_tier.value} ({unit.address})")
         return unit.unit_id
 
     def heartbeat(self, unit_id: str, utilization: float = 0.0,
@@ -852,20 +919,26 @@ class Orchestrator:
         """Full system status."""
         units_by_type = defaultdict(int)
         tflops_by_type = defaultdict(float)
+        units_by_tier = defaultdict(int)
+        tflops_by_tier = defaultdict(float)
         for u in self.units.values():
             if u.is_alive:
                 units_by_type[u.device_type.value] += 1
                 tflops_by_type[u.device_type.value] += u.tflops
+                units_by_tier[u.speed_tier.value] += 1
+                tflops_by_tier[u.speed_tier.value] += u.tflops
 
         return {
             "units": {
                 "total": len(self.units),
                 "online": sum(1 for u in self.units.values() if u.is_alive),
                 "by_type": dict(units_by_type),
+                "by_tier": dict(units_by_tier),
             },
             "tflops": {
                 "total": sum(u.tflops for u in self.units.values() if u.is_alive),
                 "by_type": dict(tflops_by_type),
+                "by_tier": dict(tflops_by_tier),
             },
             "pipelines": {
                 "active": sum(1 for p in self.pipelines.values() if p.status == "active"),
@@ -889,6 +962,15 @@ class Orchestrator:
             tflops = s['tflops']['by_type'].get(dtype, 0)
             print(f"    {dtype}: {count} units, {tflops:.1f} TFLOPS")
         print(f"  Total TFLOPS: {s['tflops']['total']:.1f}")
+        tier_names = {"A": "Datacenter", "B": "Prosumer", "C": "Consumer", "D": "CPU/Batch"}
+        if s['units'].get('by_tier'):
+            print(f"  Speed Tiers:")
+            for tier in ["A", "B", "C", "D"]:
+                count = s['units']['by_tier'].get(tier, 0)
+                tflops = s['tflops']['by_tier'].get(tier, 0)
+                if count > 0:
+                    print(f"    Tier {tier} ({tier_names[tier]}): "
+                          f"{count} units, {tflops:.1f} TFLOPS")
         print(f"  Pipelines: {s['pipelines']['active']} active")
         print(f"  Price: ${s['pricing']['per_tflop_hour']:.4f}/TFLOP-hr "
               f"(demand: {s['pricing']['demand_multiplier']:.2f}×)")
