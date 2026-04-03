@@ -1,0 +1,843 @@
+"""
+Compute Fabric Orchestrator
+============================
+The brain of the distributed compute fabric. Turns heterogeneous,
+unreliable GPU/CPU nodes into a seamless unified compute resource.
+
+Core responsibilities:
+  1. DISCOVER  - Register compute units, benchmark TFLOPS, measure latency
+  2. PLAN      - Assign model layers to units proportional to TFLOPS
+  3. ROUTE     - Direct inference requests through the pipeline
+  4. HEAL      - Detect failures, reassign work, maintain uptime
+  5. METER     - Track TFLOP-hours consumed per unit, bill users
+
+The orchestrator treats GPUs and CPUs identically — everything is
+measured in TFLOPS. A 4090 at 83 TFLOPS gets 27 layers. A 32-core
+CPU at 3 TFLOPS gets 1 layer. Both keep pace in the pipeline.
+
+Usage:
+    # Start orchestrator
+    python orchestrator.py --port 8080
+
+    # In another terminal, register a compute unit
+    python compute_unit.py --orchestrator localhost:8080
+
+    # Submit inference
+    python client.py --prompt "Hello world"
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import heapq
+import json
+import logging
+import math
+import time
+import uuid
+from collections import defaultdict
+from dataclasses import dataclass, field, asdict
+from enum import Enum
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("orchestrator")
+
+
+# ---------------------------------------------------------------------------
+# Data models
+# ---------------------------------------------------------------------------
+
+class DeviceType(str, Enum):
+    CUDA = "cuda"
+    MPS = "mps"
+    CPU = "cpu"
+    ROCm = "rocm"
+
+
+class UnitStatus(str, Enum):
+    ONLINE = "online"
+    BUSY = "busy"
+    DRAINING = "draining"  # finishing current work, won't accept new
+    OFFLINE = "offline"
+
+
+@dataclass
+class ComputeUnit:
+    """A single compute provider (one GPU or CPU pool)."""
+    unit_id: str
+    device_type: DeviceType
+    tflops: float                    # measured, not advertised
+    memory_gb: float                 # available VRAM or RAM
+    memory_used_gb: float = 0.0
+    status: UnitStatus = UnitStatus.ONLINE
+    address: str = ""                # host:port for gRPC
+    region: str = ""                 # geographic region
+    latency_ms: Dict[str, float] = field(default_factory=dict)  # ping to other units
+    assigned_layers: List[int] = field(default_factory=list)
+    model_loaded: str = ""           # which model is loaded
+    utilization: float = 0.0         # 0.0-1.0 current utilization
+    last_heartbeat: float = 0.0
+    total_tflop_hours: float = 0.0   # lifetime compute delivered
+    session_tflop_hours: float = 0.0 # current session
+    stake_amount: float = 0.0        # staked tokens (for crypto mode)
+    reputation_score: float = 1.0    # 0.0-1.0
+    errors: int = 0
+
+    @property
+    def available_memory_gb(self) -> float:
+        return self.memory_gb - self.memory_used_gb
+
+    @property
+    def is_alive(self) -> bool:
+        return (time.time() - self.last_heartbeat) < 30.0  # 30s timeout
+
+
+@dataclass
+class Pipeline:
+    """A pipeline of compute units processing a model."""
+    pipeline_id: str
+    model_name: str
+    stages: List[PipelineStage]
+    total_tflops: float
+    created_at: float = field(default_factory=time.time)
+    requests_served: int = 0
+    status: str = "active"
+
+
+@dataclass
+class PipelineStage:
+    """One stage in the pipeline — a compute unit running a range of layers."""
+    unit_id: str
+    layer_start: int
+    layer_end: int         # exclusive
+    tflops: float
+    est_time_per_token_ms: float
+
+
+@dataclass
+class InferenceRequest:
+    """A user's inference request."""
+    request_id: str
+    model_name: str
+    prompt: str
+    max_tokens: int = 256
+    priority: str = "balanced"  # "speed", "balanced", "cost"
+    pipeline_id: Optional[str] = None
+    status: str = "queued"
+    tokens_generated: int = 0
+    start_time: float = 0.0
+    tflop_hours_consumed: float = 0.0
+    cost_usd: float = 0.0
+
+
+@dataclass
+class MeteringRecord:
+    """Billing record for compute consumed."""
+    unit_id: str
+    interval_start: float
+    interval_end: float
+    tflops_delivered: float
+    memory_gb_used: float
+    tflop_hours: float
+
+
+# ---------------------------------------------------------------------------
+# Model registry — what models are available and their requirements
+# ---------------------------------------------------------------------------
+
+@dataclass
+class ModelSpec:
+    name: str
+    num_layers: int
+    hidden_dim: int
+    num_heads: int
+    param_count_b: float         # billions
+    min_memory_gb: float         # minimum total memory needed (quantized)
+    flops_per_token: float       # TFLOPS needed per token per layer
+    quantization: str = "fp16"
+
+
+MODEL_REGISTRY: Dict[str, ModelSpec] = {
+    "llama-7b": ModelSpec("llama-7b", 32, 4096, 32, 7.0, 14.0, 0.014),
+    "llama-7b-q4": ModelSpec("llama-7b-q4", 32, 4096, 32, 7.0, 4.0, 0.007),
+    "llama-13b-q4": ModelSpec("llama-13b-q4", 40, 5120, 40, 13.0, 7.5, 0.010),
+    "llama-70b-q4": ModelSpec("llama-70b-q4", 80, 8192, 64, 70.0, 35.0, 0.035),
+    "mistral-7b-q4": ModelSpec("mistral-7b-q4", 32, 4096, 32, 7.0, 4.0, 0.007),
+}
+
+
+# ---------------------------------------------------------------------------
+# Pricing engine
+# ---------------------------------------------------------------------------
+
+class PricingEngine:
+    """Dynamic pricing based on supply/demand."""
+
+    BASE_PRICE_PER_TFLOP_HOUR = 0.04  # USD
+
+    def __init__(self):
+        self.demand_multiplier = 1.0
+
+    def update_demand(self, total_tflops_available: float, total_tflops_requested: float):
+        if total_tflops_available > 0:
+            utilization = total_tflops_requested / total_tflops_available
+            # Price goes up with utilization: 1× at 50%, 2× at 90%, 0.5× at 10%
+            self.demand_multiplier = 0.5 + utilization * 1.5
+        else:
+            self.demand_multiplier = 2.0  # no supply = expensive
+
+    def price_per_tflop_hour(self, priority: str = "balanced") -> float:
+        priority_mult = {"cost": 0.6, "balanced": 1.0, "speed": 1.5}
+        return (self.BASE_PRICE_PER_TFLOP_HOUR
+                * self.demand_multiplier
+                * priority_mult.get(priority, 1.0))
+
+    def estimate_cost(self, tflops_needed: float, duration_hours: float,
+                      priority: str = "balanced") -> float:
+        return tflops_needed * duration_hours * self.price_per_tflop_hour(priority)
+
+
+# ---------------------------------------------------------------------------
+# Pipeline planner — the core scheduling algorithm
+# ---------------------------------------------------------------------------
+
+class PipelinePlanner:
+    """Assigns model layers to compute units proportional to their TFLOPS.
+
+    The key algorithm:
+      1. Sort available units by latency (prefer nearby units)
+      2. Filter by memory (must fit assigned layers)
+      3. Assign layers proportional to TFLOPS
+      4. Verify no bottleneck (slowest stage within 2× of fastest)
+      5. If bottleneck, rebalance or exclude slow units
+    """
+
+    def __init__(self, max_latency_ms: float = 50.0, max_bottleneck_ratio: float = 2.0):
+        self.max_latency_ms = max_latency_ms
+        self.max_bottleneck_ratio = max_bottleneck_ratio
+
+    def plan(self, model: ModelSpec, units: List[ComputeUnit],
+             priority: str = "balanced") -> Optional[Pipeline]:
+        """Create an optimal pipeline for the given model and available units."""
+
+        if not units:
+            return None
+
+        # Step 1: Filter units by status and minimum capability
+        available = [u for u in units if u.is_alive and u.status == UnitStatus.ONLINE]
+        if not available:
+            log.warning("No available compute units")
+            return None
+
+        # Step 2: Sort by TFLOPS (descending) — prefer fast units
+        available.sort(key=lambda u: u.tflops, reverse=True)
+
+        # Step 3: Select units that fit within latency budget
+        # Start with the fastest unit, add nearby units
+        selected = [available[0]]
+        for unit in available[1:]:
+            # Check latency to all selected units
+            max_lat = max(
+                (unit.latency_ms.get(s.unit_id, 999) for s in selected),
+                default=0
+            )
+            if max_lat <= self.max_latency_ms or priority == "cost":
+                selected.append(unit)
+
+        # Step 4: Check total memory
+        total_memory = sum(u.available_memory_gb for u in selected)
+        if total_memory < model.min_memory_gb:
+            log.warning(f"Insufficient memory: {total_memory:.1f}GB < {model.min_memory_gb:.1f}GB")
+            # Try adding more units even if latency is higher
+            for unit in available:
+                if unit not in selected:
+                    selected.append(unit)
+                    total_memory += unit.available_memory_gb
+                    if total_memory >= model.min_memory_gb:
+                        break
+            if total_memory < model.min_memory_gb:
+                return None
+
+        # Step 5: Assign layers proportional to TFLOPS
+        total_tflops = sum(u.tflops for u in selected)
+        stages = []
+        layer_cursor = 0
+
+        for i, unit in enumerate(selected):
+            fraction = unit.tflops / total_tflops
+            n_layers = max(1, round(model.num_layers * fraction))
+
+            # Last unit gets remaining layers
+            if i == len(selected) - 1:
+                n_layers = model.num_layers - layer_cursor
+            else:
+                n_layers = min(n_layers, model.num_layers - layer_cursor)
+
+            if n_layers <= 0:
+                continue
+
+            # Estimate time per token for this stage
+            est_time = n_layers * model.flops_per_token / unit.tflops * 1000  # ms
+
+            # Check memory: each layer needs ~(param_count / num_layers) memory
+            mem_per_layer = model.min_memory_gb / model.num_layers
+            mem_needed = n_layers * mem_per_layer
+            if mem_needed > unit.available_memory_gb:
+                # Reduce layers to fit memory
+                n_layers = int(unit.available_memory_gb / mem_per_layer)
+                if n_layers <= 0:
+                    continue
+                est_time = n_layers * model.flops_per_token / unit.tflops * 1000
+
+            stage = PipelineStage(
+                unit_id=unit.unit_id,
+                layer_start=layer_cursor,
+                layer_end=layer_cursor + n_layers,
+                tflops=unit.tflops,
+                est_time_per_token_ms=est_time,
+            )
+            stages.append(stage)
+            layer_cursor += n_layers
+
+            if layer_cursor >= model.num_layers:
+                break
+
+        if layer_cursor < model.num_layers:
+            log.warning(f"Could not assign all layers: {layer_cursor}/{model.num_layers}")
+            return None
+
+        # Step 6: Check for bottleneck
+        times = [s.est_time_per_token_ms for s in stages]
+        if max(times) / max(min(times), 0.001) > self.max_bottleneck_ratio:
+            # Rebalance: take layers from slow stage, give to fast stage
+            stages = self._rebalance(stages, model)
+
+        pipeline = Pipeline(
+            pipeline_id=str(uuid.uuid4())[:8],
+            model_name=model.name,
+            stages=stages,
+            total_tflops=total_tflops,
+        )
+
+        log.info(f"Pipeline {pipeline.pipeline_id}: {len(stages)} stages, "
+                 f"{total_tflops:.1f} TFLOPS, "
+                 f"est {sum(times):.1f}ms/token")
+
+        return pipeline
+
+    def _rebalance(self, stages: List[PipelineStage], model: ModelSpec) -> List[PipelineStage]:
+        """Move layers from slow stages to fast stages to reduce bottleneck."""
+        for _ in range(10):  # max iterations
+            times = [(s.est_time_per_token_ms, i) for i, s in enumerate(stages)]
+            slowest_time, slowest_idx = max(times)
+            fastest_time, fastest_idx = min(times)
+
+            if slowest_time / max(fastest_time, 0.001) <= self.max_bottleneck_ratio:
+                break
+
+            slow = stages[slowest_idx]
+            fast = stages[fastest_idx]
+            n_slow_layers = slow.layer_end - slow.layer_start
+            n_fast_layers = fast.layer_end - fast.layer_start
+
+            if n_slow_layers <= 1:
+                break  # can't reduce further
+
+            # Move 1 layer from slow to fast
+            # Only works if they're adjacent in the pipeline
+            if slowest_idx == fastest_idx + 1:
+                # Fast is before slow: fast takes one more layer
+                stages[fastest_idx] = PipelineStage(
+                    fast.unit_id, fast.layer_start, fast.layer_end + 1,
+                    fast.tflops,
+                    (n_fast_layers + 1) * model.flops_per_token / fast.tflops * 1000
+                )
+                stages[slowest_idx] = PipelineStage(
+                    slow.unit_id, slow.layer_start + 1, slow.layer_end,
+                    slow.tflops,
+                    (n_slow_layers - 1) * model.flops_per_token / slow.tflops * 1000
+                )
+            elif slowest_idx + 1 == fastest_idx:
+                # Slow is before fast
+                stages[fastest_idx] = PipelineStage(
+                    fast.unit_id, fast.layer_start - 1, fast.layer_end,
+                    fast.tflops,
+                    (n_fast_layers + 1) * model.flops_per_token / fast.tflops * 1000
+                )
+                stages[slowest_idx] = PipelineStage(
+                    slow.unit_id, slow.layer_start, slow.layer_end - 1,
+                    slow.tflops,
+                    (n_slow_layers - 1) * model.flops_per_token / slow.tflops * 1000
+                )
+            else:
+                break  # non-adjacent, can't rebalance simply
+
+        return stages
+
+
+# ---------------------------------------------------------------------------
+# Health monitor — detect failures, trigger reassignment
+# ---------------------------------------------------------------------------
+
+class HealthMonitor:
+    """Monitors compute unit health and triggers failover."""
+
+    def __init__(self, heartbeat_timeout: float = 30.0, max_errors: int = 3):
+        self.heartbeat_timeout = heartbeat_timeout
+        self.max_errors = max_errors
+
+    def check_unit(self, unit: ComputeUnit) -> UnitStatus:
+        """Check if a unit is healthy."""
+        if time.time() - unit.last_heartbeat > self.heartbeat_timeout:
+            return UnitStatus.OFFLINE
+        if unit.errors >= self.max_errors:
+            return UnitStatus.DRAINING
+        return unit.status
+
+    def find_dead_units(self, units: Dict[str, ComputeUnit]) -> List[str]:
+        """Return IDs of units that have gone offline."""
+        dead = []
+        for uid, unit in units.items():
+            if not unit.is_alive and unit.status != UnitStatus.OFFLINE:
+                dead.append(uid)
+        return dead
+
+
+# ---------------------------------------------------------------------------
+# Metering — track compute usage for billing
+# ---------------------------------------------------------------------------
+
+class MeteringService:
+    """Tracks TFLOP-hours consumed per unit and per user."""
+
+    def __init__(self, pricing: PricingEngine):
+        self.pricing = pricing
+        self.records: List[MeteringRecord] = []
+        self.unit_totals: Dict[str, float] = defaultdict(float)  # tflop-hours
+        self.user_totals: Dict[str, float] = defaultdict(float)  # USD
+
+    def record(self, unit_id: str, tflops_delivered: float,
+               duration_seconds: float, memory_gb: float = 0):
+        tflop_hours = tflops_delivered * (duration_seconds / 3600.0)
+        now = time.time()
+        self.records.append(MeteringRecord(
+            unit_id=unit_id,
+            interval_start=now - duration_seconds,
+            interval_end=now,
+            tflops_delivered=tflops_delivered,
+            memory_gb_used=memory_gb,
+            tflop_hours=tflop_hours,
+        ))
+        self.unit_totals[unit_id] += tflop_hours
+
+    def get_provider_earnings(self, unit_id: str) -> float:
+        """What a provider has earned."""
+        tflop_hours = self.unit_totals[unit_id]
+        # Providers get 75% of the user price
+        return tflop_hours * self.pricing.BASE_PRICE_PER_TFLOP_HOUR * 0.75
+
+    def get_user_cost(self, tflop_hours: float, priority: str = "balanced") -> float:
+        return tflop_hours * self.pricing.price_per_tflop_hour(priority)
+
+    def summary(self) -> Dict:
+        total_tflop_hours = sum(self.unit_totals.values())
+        total_revenue = total_tflop_hours * self.pricing.BASE_PRICE_PER_TFLOP_HOUR
+        return {
+            "total_tflop_hours": total_tflop_hours,
+            "total_records": len(self.records),
+            "providers": len(self.unit_totals),
+            "estimated_revenue": total_revenue,
+        }
+
+
+# ---------------------------------------------------------------------------
+# The Orchestrator — ties everything together
+# ---------------------------------------------------------------------------
+
+class Orchestrator:
+    """The central coordination service for the compute fabric.
+
+    This is the product. Everything else is plumbing.
+    """
+
+    def __init__(self):
+        self.units: Dict[str, ComputeUnit] = {}
+        self.pipelines: Dict[str, Pipeline] = {}
+        self.requests: Dict[str, InferenceRequest] = {}
+        self.planner = PipelinePlanner()
+        self.health = HealthMonitor()
+        self.pricing = PricingEngine()
+        self.metering = MeteringService(self.pricing)
+        self._lock = asyncio.Lock() if asyncio else None
+
+    # ── Unit management ──
+
+    def register_unit(self, unit: ComputeUnit) -> str:
+        """Register a new compute unit."""
+        unit.last_heartbeat = time.time()
+        self.units[unit.unit_id] = unit
+        log.info(f"Registered {unit.device_type.value} unit {unit.unit_id}: "
+                 f"{unit.tflops:.1f} TFLOPS, {unit.memory_gb:.1f}GB "
+                 f"({unit.address})")
+        return unit.unit_id
+
+    def heartbeat(self, unit_id: str, utilization: float = 0.0,
+                  tflops_delivered: float = 0.0, memory_used_gb: float = 0.0) -> Dict:
+        """Process heartbeat from a compute unit."""
+        if unit_id not in self.units:
+            return {"error": "unknown unit"}
+
+        unit = self.units[unit_id]
+        dt = time.time() - unit.last_heartbeat
+        unit.last_heartbeat = time.time()
+        unit.utilization = utilization
+        unit.memory_used_gb = memory_used_gb
+
+        # Record metering
+        if tflops_delivered > 0 and dt > 0:
+            self.metering.record(unit_id, tflops_delivered, dt, memory_used_gb)
+            unit.session_tflop_hours += tflops_delivered * (dt / 3600.0)
+            unit.total_tflop_hours += tflops_delivered * (dt / 3600.0)
+
+        return {
+            "status": "ok",
+            "assigned_layers": unit.assigned_layers,
+            "model": unit.model_loaded,
+        }
+
+    def deregister_unit(self, unit_id: str):
+        """Remove a compute unit."""
+        if unit_id in self.units:
+            unit = self.units[unit_id]
+            unit.status = UnitStatus.OFFLINE
+            log.info(f"Deregistered unit {unit_id} "
+                     f"(delivered {unit.session_tflop_hours:.2f} TFLOP-hours)")
+            # Trigger pipeline repair if this unit was in a pipeline
+            self._repair_pipelines(unit_id)
+            del self.units[unit_id]
+
+    def update_latency(self, unit_id: str, latencies: Dict[str, float]):
+        """Update measured latencies from a unit to its peers."""
+        if unit_id in self.units:
+            self.units[unit_id].latency_ms = latencies
+
+    # ── Pipeline management ──
+
+    def create_pipeline(self, model_name: str,
+                        priority: str = "balanced") -> Optional[Pipeline]:
+        """Create an inference pipeline for a model."""
+        if model_name not in MODEL_REGISTRY:
+            log.error(f"Unknown model: {model_name}")
+            return None
+
+        model = MODEL_REGISTRY[model_name]
+        available = [u for u in self.units.values()
+                     if u.is_alive and u.status == UnitStatus.ONLINE]
+
+        pipeline = self.planner.plan(model, available, priority)
+        if pipeline:
+            self.pipelines[pipeline.pipeline_id] = pipeline
+            # Mark units as assigned
+            for stage in pipeline.stages:
+                unit = self.units[stage.unit_id]
+                unit.assigned_layers = list(range(stage.layer_start, stage.layer_end))
+                unit.model_loaded = model_name
+                unit.status = UnitStatus.BUSY
+            log.info(f"Created pipeline {pipeline.pipeline_id} for {model_name}")
+        return pipeline
+
+    def _repair_pipelines(self, failed_unit_id: str):
+        """Repair pipelines affected by a unit going offline."""
+        for pid, pipeline in list(self.pipelines.items()):
+            affected = [s for s in pipeline.stages if s.unit_id == failed_unit_id]
+            if not affected:
+                continue
+
+            log.warning(f"Pipeline {pid} lost unit {failed_unit_id}, attempting repair")
+
+            # Find replacement unit
+            model = MODEL_REGISTRY[pipeline.model_name]
+            available = [u for u in self.units.values()
+                         if u.is_alive and u.status == UnitStatus.ONLINE
+                         and u.unit_id != failed_unit_id]
+
+            if not available:
+                log.error(f"Pipeline {pid}: no replacement units available")
+                pipeline.status = "degraded"
+                continue
+
+            # Pick best replacement (highest TFLOPS that fits)
+            for stage in affected:
+                n_layers = stage.layer_end - stage.layer_start
+                mem_needed = n_layers * (model.min_memory_gb / model.num_layers)
+
+                candidates = [u for u in available
+                              if u.available_memory_gb >= mem_needed]
+                if candidates:
+                    replacement = max(candidates, key=lambda u: u.tflops)
+                    stage.unit_id = replacement.unit_id
+                    stage.tflops = replacement.tflops
+                    stage.est_time_per_token_ms = (
+                        n_layers * model.flops_per_token / replacement.tflops * 1000
+                    )
+                    replacement.assigned_layers = list(range(stage.layer_start, stage.layer_end))
+                    replacement.model_loaded = pipeline.model_name
+                    replacement.status = UnitStatus.BUSY
+                    log.info(f"Pipeline {pid}: replaced with unit {replacement.unit_id}")
+                else:
+                    log.error(f"Pipeline {pid}: no unit with enough memory for {n_layers} layers")
+                    pipeline.status = "degraded"
+
+    # ── Inference routing ──
+
+    def submit_request(self, model_name: str, prompt: str,
+                       max_tokens: int = 256, priority: str = "balanced") -> InferenceRequest:
+        """Submit an inference request."""
+        # Find or create a pipeline
+        pipeline = None
+        for p in self.pipelines.values():
+            if p.model_name == model_name and p.status == "active":
+                pipeline = p
+                break
+
+        if pipeline is None:
+            pipeline = self.create_pipeline(model_name, priority)
+
+        req = InferenceRequest(
+            request_id=str(uuid.uuid4())[:8],
+            model_name=model_name,
+            prompt=prompt,
+            max_tokens=max_tokens,
+            priority=priority,
+            pipeline_id=pipeline.pipeline_id if pipeline else None,
+            start_time=time.time(),
+        )
+        self.requests[req.request_id] = req
+
+        if pipeline:
+            req.status = "running"
+            log.info(f"Request {req.request_id}: routed to pipeline {pipeline.pipeline_id}")
+        else:
+            req.status = "queued"
+            log.warning(f"Request {req.request_id}: no pipeline available, queued")
+
+        return req
+
+    # ── Health check loop ──
+
+    def health_check(self) -> Dict:
+        """Run health checks on all units and repair pipelines."""
+        dead = self.health.find_dead_units(self.units)
+        for uid in dead:
+            log.warning(f"Unit {uid} is dead (no heartbeat)")
+            self.units[uid].status = UnitStatus.OFFLINE
+            self._repair_pipelines(uid)
+
+        # Update pricing based on utilization
+        total_available = sum(u.tflops for u in self.units.values() if u.is_alive)
+        total_busy = sum(u.tflops for u in self.units.values()
+                         if u.status == UnitStatus.BUSY)
+        self.pricing.update_demand(total_available, total_busy)
+
+        return {
+            "units_online": sum(1 for u in self.units.values() if u.is_alive),
+            "units_offline": sum(1 for u in self.units.values() if not u.is_alive),
+            "total_tflops": total_available,
+            "busy_tflops": total_busy,
+            "active_pipelines": sum(1 for p in self.pipelines.values() if p.status == "active"),
+            "price_per_tflop_hr": self.pricing.price_per_tflop_hour(),
+        }
+
+    # ── Status and reporting ──
+
+    def status(self) -> Dict:
+        """Full system status."""
+        units_by_type = defaultdict(int)
+        tflops_by_type = defaultdict(float)
+        for u in self.units.values():
+            if u.is_alive:
+                units_by_type[u.device_type.value] += 1
+                tflops_by_type[u.device_type.value] += u.tflops
+
+        return {
+            "units": {
+                "total": len(self.units),
+                "online": sum(1 for u in self.units.values() if u.is_alive),
+                "by_type": dict(units_by_type),
+            },
+            "tflops": {
+                "total": sum(u.tflops for u in self.units.values() if u.is_alive),
+                "by_type": dict(tflops_by_type),
+            },
+            "pipelines": {
+                "active": sum(1 for p in self.pipelines.values() if p.status == "active"),
+                "total": len(self.pipelines),
+            },
+            "pricing": {
+                "per_tflop_hour": self.pricing.price_per_tflop_hour(),
+                "demand_multiplier": self.pricing.demand_multiplier,
+            },
+            "metering": self.metering.summary(),
+        }
+
+    def print_status(self):
+        """Pretty-print system status."""
+        s = self.status()
+        print(f"\n{'='*60}")
+        print(f"  COMPUTE FABRIC STATUS")
+        print(f"{'='*60}")
+        print(f"  Units: {s['units']['online']}/{s['units']['total']} online")
+        for dtype, count in s['units']['by_type'].items():
+            tflops = s['tflops']['by_type'].get(dtype, 0)
+            print(f"    {dtype}: {count} units, {tflops:.1f} TFLOPS")
+        print(f"  Total TFLOPS: {s['tflops']['total']:.1f}")
+        print(f"  Pipelines: {s['pipelines']['active']} active")
+        print(f"  Price: ${s['pricing']['per_tflop_hour']:.4f}/TFLOP-hr "
+              f"(demand: {s['pricing']['demand_multiplier']:.2f}×)")
+        if s['metering']['total_tflop_hours'] > 0:
+            print(f"  Compute delivered: {s['metering']['total_tflop_hours']:.2f} TFLOP-hrs")
+        print(f"{'='*60}\n")
+
+
+# ---------------------------------------------------------------------------
+# Simulation — test the orchestrator without real GPUs
+# ---------------------------------------------------------------------------
+
+def simulate():
+    """Simulate a distributed compute fabric with various device types."""
+    orch = Orchestrator()
+
+    print("="*60)
+    print("  COMPUTE FABRIC SIMULATION")
+    print("="*60)
+
+    # Register diverse compute units
+    units_spec = [
+        ("gpu-4090-a",  DeviceType.CUDA, 83.0, 24.0, "us-west", "192.168.1.10:50051"),
+        ("gpu-4090-b",  DeviceType.CUDA, 83.0, 24.0, "us-west", "192.168.1.11:50051"),
+        ("gpu-3060",    DeviceType.CUDA, 13.0, 12.0, "us-west", "192.168.1.12:50051"),
+        ("mac-m2",      DeviceType.MPS,   7.0, 16.0, "us-west", "192.168.1.20:50051"),
+        ("cpu-server",  DeviceType.CPU,   3.0, 64.0, "us-west", "192.168.1.30:50051"),
+        ("cpu-desktop", DeviceType.CPU,   1.5, 32.0, "us-east", "10.0.0.5:50051"),
+        ("gpu-3090-eu", DeviceType.CUDA, 36.0, 24.0, "eu-west", "10.0.1.10:50051"),
+    ]
+
+    for uid, dtype, tflops, mem, region, addr in units_spec:
+        unit = ComputeUnit(
+            unit_id=uid, device_type=dtype, tflops=tflops,
+            memory_gb=mem, address=addr, region=region,
+        )
+        orch.register_unit(unit)
+
+    # Set latencies (ms) — nearby units have low latency
+    latency_matrix = {
+        "gpu-4090-a":  {"gpu-4090-b": 0.5, "gpu-3060": 1.0, "mac-m2": 2.0, "cpu-server": 1.5, "cpu-desktop": 25.0, "gpu-3090-eu": 80.0},
+        "gpu-4090-b":  {"gpu-4090-a": 0.5, "gpu-3060": 1.0, "mac-m2": 2.0, "cpu-server": 1.5, "cpu-desktop": 25.0, "gpu-3090-eu": 80.0},
+        "gpu-3060":    {"gpu-4090-a": 1.0, "gpu-4090-b": 1.0, "mac-m2": 2.5, "cpu-server": 2.0, "cpu-desktop": 25.0, "gpu-3090-eu": 80.0},
+        "mac-m2":      {"gpu-4090-a": 2.0, "gpu-4090-b": 2.0, "gpu-3060": 2.5, "cpu-server": 3.0, "cpu-desktop": 25.0, "gpu-3090-eu": 85.0},
+        "cpu-server":  {"gpu-4090-a": 1.5, "gpu-4090-b": 1.5, "gpu-3060": 2.0, "mac-m2": 3.0, "cpu-desktop": 25.0, "gpu-3090-eu": 80.0},
+        "cpu-desktop": {"gpu-4090-a": 25.0, "gpu-4090-b": 25.0, "gpu-3060": 25.0, "mac-m2": 25.0, "cpu-server": 25.0, "gpu-3090-eu": 60.0},
+        "gpu-3090-eu": {"gpu-4090-a": 80.0, "gpu-4090-b": 80.0, "gpu-3060": 80.0, "mac-m2": 85.0, "cpu-server": 80.0, "cpu-desktop": 60.0},
+    }
+    for uid, lats in latency_matrix.items():
+        orch.update_latency(uid, lats)
+
+    orch.print_status()
+
+    # Test 1: Create pipeline for LLaMA-7B (small, fits on one GPU)
+    print("\n--- Test 1: LLaMA-7B-Q4 pipeline ---")
+    p1 = orch.create_pipeline("llama-7b-q4", priority="speed")
+    if p1:
+        print(f"  Pipeline {p1.pipeline_id}: {len(p1.stages)} stages")
+        for s in p1.stages:
+            unit = orch.units[s.unit_id]
+            print(f"    {s.unit_id} ({unit.device_type.value}, {s.tflops:.1f} TFLOPS): "
+                  f"layers {s.layer_start}-{s.layer_end-1} "
+                  f"({s.est_time_per_token_ms:.2f}ms/token)")
+        total_time = sum(s.est_time_per_token_ms for s in p1.stages)
+        print(f"  Total: {total_time:.2f}ms/token = {1000/total_time:.0f} tokens/sec")
+
+    # Reset units
+    for u in orch.units.values():
+        u.status = UnitStatus.ONLINE
+        u.assigned_layers = []
+        u.model_loaded = ""
+
+    # Test 2: Create pipeline for LLaMA-70B (needs multiple GPUs + CPU)
+    print("\n--- Test 2: LLaMA-70B-Q4 pipeline ---")
+    p2 = orch.create_pipeline("llama-70b-q4", priority="balanced")
+    if p2:
+        print(f"  Pipeline {p2.pipeline_id}: {len(p2.stages)} stages")
+        for s in p2.stages:
+            unit = orch.units[s.unit_id]
+            print(f"    {s.unit_id} ({unit.device_type.value}, {s.tflops:.1f} TFLOPS): "
+                  f"layers {s.layer_start}-{s.layer_end-1} "
+                  f"({s.est_time_per_token_ms:.2f}ms/token)")
+        total_time = sum(s.est_time_per_token_ms for s in p2.stages)
+        bottleneck = max(s.est_time_per_token_ms for s in p2.stages)
+        print(f"  Pipeline latency: {total_time:.2f}ms/token")
+        print(f"  Bottleneck stage: {bottleneck:.2f}ms")
+        print(f"  Throughput (pipelined): {1000/bottleneck:.0f} tokens/sec")
+    else:
+        print("  Could not create pipeline (insufficient resources)")
+
+    # Test 3: Simulate unit failure
+    if p2:
+        print("\n--- Test 3: Simulate gpu-3060 failure ---")
+        orch.deregister_unit("gpu-3060")
+        # Check pipeline health
+        health = orch.health_check()
+        print(f"  After failure: {health['units_online']} units online, "
+              f"{health['total_tflops']:.1f} TFLOPS")
+        if p2.pipeline_id in orch.pipelines:
+            p2_repaired = orch.pipelines[p2.pipeline_id]
+            print(f"  Pipeline status: {p2_repaired.status}")
+            for s in p2_repaired.stages:
+                print(f"    {s.unit_id}: layers {s.layer_start}-{s.layer_end-1}")
+
+    # Test 4: Cost estimation
+    print("\n--- Test 4: Cost estimation ---")
+    for priority in ["cost", "balanced", "speed"]:
+        cost = orch.pricing.estimate_cost(
+            tflops_needed=50, duration_hours=1.0, priority=priority)
+        print(f"  {priority:>10s}: ${cost:.2f}/hr for 50 TFLOPS")
+
+    # Test 5: Submit inference request
+    print("\n--- Test 5: Inference request ---")
+    # Re-register the failed unit
+    orch.register_unit(ComputeUnit(
+        unit_id="gpu-3060-new", device_type=DeviceType.CUDA,
+        tflops=13.0, memory_gb=12.0, address="192.168.1.13:50051",
+        region="us-west",
+    ))
+    req = orch.submit_request("llama-7b-q4", "What is the meaning of life?")
+    print(f"  Request {req.request_id}: status={req.status}, "
+          f"pipeline={req.pipeline_id}")
+
+    # Final status
+    orch.print_status()
+
+    # Metering summary
+    # Simulate some compute delivery
+    for uid in ["gpu-4090-a", "gpu-4090-b", "gpu-3060-new", "cpu-server"]:
+        if uid in orch.units:
+            u = orch.units[uid]
+            orch.metering.record(uid, u.tflops * 0.8, 3600)  # 1 hour at 80%
+
+    print("--- Billing summary ---")
+    for uid in ["gpu-4090-a", "gpu-4090-b", "gpu-3060-new", "cpu-server"]:
+        earnings = orch.metering.get_provider_earnings(uid)
+        tflop_hrs = orch.metering.unit_totals.get(uid, 0)
+        print(f"  {uid:>15s}: {tflop_hrs:.1f} TFLOP-hrs → ${earnings:.2f} earned")
+
+    total = orch.metering.summary()
+    print(f"  {'TOTAL':>15s}: {total['total_tflop_hours']:.1f} TFLOP-hrs → "
+          f"${total['estimated_revenue']:.2f} revenue")
+
+    print("\nDone.")
+
+
+if __name__ == "__main__":
+    simulate()
