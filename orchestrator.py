@@ -172,31 +172,209 @@ MODEL_REGISTRY: Dict[str, ModelSpec] = {
 # Pricing engine
 # ---------------------------------------------------------------------------
 
+class ProviderTier(str, Enum):
+    BRONZE = "bronze"      # < 90% uptime
+    SILVER = "silver"      # 90-95%
+    GOLD = "gold"          # 95-99%
+    PLATINUM = "platinum"  # 99%+
+
+
+@dataclass
+class PricingConfig:
+    """All pricing parameters in one place."""
+    # --- Provider: Availability fee (paid ALWAYS, covers electricity + wear) ---
+    # Per-TFLOP-hr so a 83TF GPU earns ~$0.05/hr, a 3TF CPU earns ~$0.002/hr
+    availability_fee_per_tflop_hr: float = 0.0006
+
+    # --- Provider: Utilization fee (paid when compute is USED) ---
+    utilization_fee_per_tflop_hr: float = 0.03
+
+    # --- User pricing (what the user pays) ---
+    spot_price_per_tflop_hr: float = 0.04
+    ondemand_price_per_tflop_hr: float = 0.08
+    priority_price_per_tflop_hr: float = 0.12
+
+    # --- Dynamic pricing bounds ---
+    min_price_multiplier: float = 0.5    # floor: 50% of base
+    max_price_multiplier: float = 3.0    # cap: 300% of base
+
+    # --- Platform margin ---
+    platform_margin: float = 0.25        # 25% of user payments
+
+    # --- Provider tier multipliers (on utilization fee) ---
+    tier_multipliers: Dict[str, float] = field(default_factory=lambda: {
+        "bronze": 1.0, "silver": 1.1, "gold": 1.2, "platinum": 1.3,
+    })
+
+    # --- Electricity cost estimates (USD per TFLOP-hr, for reference) ---
+    est_electricity_per_tflop_hr: float = 0.0004  # ~$0.036/hr for 83TF GPU at $0.12/kWh
+
+
+@dataclass
+class ProviderEarnings:
+    """Tracks a provider's earnings breakdown."""
+    unit_id: str
+    availability_hours: float = 0.0
+    availability_earned: float = 0.0
+    utilization_tflop_hours: float = 0.0
+    utilization_earned: float = 0.0
+
+    @property
+    def total_earned(self) -> float:
+        return self.availability_earned + self.utilization_earned
+
+
 class PricingEngine:
-    """Dynamic pricing based on supply/demand."""
+    """Two-fee pricing: availability (always paid) + utilization (when used).
 
-    BASE_PRICE_PER_TFLOP_HOUR = 0.04  # USD
+    Provider earnings:
+      availability_fee = tflops × hours_online × availability_rate × tier_mult
+      utilization_fee  = tflops_delivered × utilization_rate × tier_mult
 
-    def __init__(self):
+    User cost:
+      price = tflops_consumed × dynamic_rate(priority, supply/demand)
+
+    Platform margin:
+      user_payment - provider_payment = platform revenue
+    """
+
+    def __init__(self, config: Optional[PricingConfig] = None):
+        self.config = config or PricingConfig()
         self.demand_multiplier = 1.0
+        self.provider_earnings: Dict[str, ProviderEarnings] = {}
 
-    def update_demand(self, total_tflops_available: float, total_tflops_requested: float):
+    def update_demand(self, total_tflops_available: float, total_tflops_busy: float):
+        """Update dynamic pricing based on network utilization."""
         if total_tflops_available > 0:
-            utilization = total_tflops_requested / total_tflops_available
-            # Price goes up with utilization: 1× at 50%, 2× at 90%, 0.5× at 10%
-            self.demand_multiplier = 0.5 + utilization * 1.5
+            utilization = total_tflops_busy / total_tflops_available
+            # Smooth curve: 0.5× at 0% util, 1× at 50%, 2× at 90%, 3× at 100%
+            raw = 0.5 + utilization * 2.5
+            self.demand_multiplier = max(
+                self.config.min_price_multiplier,
+                min(self.config.max_price_multiplier, raw)
+            )
         else:
-            self.demand_multiplier = 2.0  # no supply = expensive
+            self.demand_multiplier = self.config.max_price_multiplier
+
+    # ── User-facing pricing ──
 
     def price_per_tflop_hour(self, priority: str = "balanced") -> float:
-        priority_mult = {"cost": 0.6, "balanced": 1.0, "speed": 1.5}
-        return (self.BASE_PRICE_PER_TFLOP_HOUR
-                * self.demand_multiplier
-                * priority_mult.get(priority, 1.0))
+        """What the user pays per TFLOP-hour."""
+        base = {
+            "cost": self.config.spot_price_per_tflop_hr,
+            "spot": self.config.spot_price_per_tflop_hr,
+            "balanced": self.config.ondemand_price_per_tflop_hr,
+            "ondemand": self.config.ondemand_price_per_tflop_hr,
+            "speed": self.config.priority_price_per_tflop_hr,
+            "priority": self.config.priority_price_per_tflop_hr,
+        }.get(priority, self.config.ondemand_price_per_tflop_hr)
+        return base * self.demand_multiplier
 
     def estimate_cost(self, tflops_needed: float, duration_hours: float,
                       priority: str = "balanced") -> float:
+        """Estimate total user cost."""
         return tflops_needed * duration_hours * self.price_per_tflop_hour(priority)
+
+    # ── Provider-facing pricing ──
+
+    def get_tier(self, uptime_pct: float) -> str:
+        """Determine provider tier from uptime percentage."""
+        if uptime_pct >= 99.0:
+            return "platinum"
+        elif uptime_pct >= 95.0:
+            return "gold"
+        elif uptime_pct >= 90.0:
+            return "silver"
+        return "bronze"
+
+    def tier_multiplier(self, tier: str) -> float:
+        return self.config.tier_multipliers.get(tier, 1.0)
+
+    def compute_availability_payment(self, tflops: float, hours_online: float,
+                                     tier: str = "bronze") -> float:
+        """What a provider earns just for being online."""
+        return (tflops * hours_online
+                * self.config.availability_fee_per_tflop_hr
+                * self.tier_multiplier(tier))
+
+    def compute_utilization_payment(self, tflops_delivered: float,
+                                    tier: str = "bronze") -> float:
+        """What a provider earns for compute actually used."""
+        return (tflops_delivered
+                * self.config.utilization_fee_per_tflop_hr
+                * self.tier_multiplier(tier))
+
+    # ── Earnings tracking ──
+
+    def record_availability(self, unit_id: str, tflops: float,
+                            hours: float, tier: str = "bronze"):
+        """Record availability time for a provider."""
+        if unit_id not in self.provider_earnings:
+            self.provider_earnings[unit_id] = ProviderEarnings(unit_id=unit_id)
+        e = self.provider_earnings[unit_id]
+        payment = self.compute_availability_payment(tflops, hours, tier)
+        e.availability_hours += hours
+        e.availability_earned += payment
+
+    def record_utilization(self, unit_id: str, tflop_hours: float,
+                           tier: str = "bronze"):
+        """Record compute delivery for a provider."""
+        if unit_id not in self.provider_earnings:
+            self.provider_earnings[unit_id] = ProviderEarnings(unit_id=unit_id)
+        e = self.provider_earnings[unit_id]
+        payment = self.compute_utilization_payment(tflop_hours, tier)
+        e.utilization_tflop_hours += tflop_hours
+        e.utilization_earned += payment
+
+    def get_earnings(self, unit_id: str) -> Dict:
+        """Get earnings breakdown for a provider."""
+        e = self.provider_earnings.get(unit_id, ProviderEarnings(unit_id=unit_id))
+        return {
+            "unit_id": unit_id,
+            "availability_hours": round(e.availability_hours, 2),
+            "availability_earned": round(e.availability_earned, 4),
+            "utilization_tflop_hours": round(e.utilization_tflop_hours, 2),
+            "utilization_earned": round(e.utilization_earned, 4),
+            "total_earned": round(e.total_earned, 4),
+        }
+
+    def network_economics(self, units: Dict[str, "ComputeUnit"]) -> Dict:
+        """Summary of network-wide economics."""
+        total_tflops = sum(u.tflops for u in units.values() if u.is_alive)
+        busy_tflops = sum(u.tflops for u in units.values()
+                          if u.status == UnitStatus.BUSY)
+        utilization = busy_tflops / max(total_tflops, 1)
+
+        # Hourly economics
+        avail_cost_hr = sum(
+            self.compute_availability_payment(u.tflops, 1.0, self.get_tier(100))
+            for u in units.values() if u.is_alive
+        )
+        user_revenue_hr = busy_tflops * self.price_per_tflop_hour("balanced")
+        provider_util_hr = busy_tflops * self.config.utilization_fee_per_tflop_hr
+
+        return {
+            "total_tflops": round(total_tflops, 1),
+            "busy_tflops": round(busy_tflops, 1),
+            "utilization": round(utilization * 100, 1),
+            "demand_multiplier": round(self.demand_multiplier, 2),
+            "hourly": {
+                "user_revenue": round(user_revenue_hr, 2),
+                "provider_availability_cost": round(avail_cost_hr, 2),
+                "provider_utilization_cost": round(provider_util_hr, 2),
+                "platform_margin": round(
+                    user_revenue_hr - avail_cost_hr - provider_util_hr, 2),
+            },
+            "user_price_per_tflop_hr": {
+                "spot": round(self.price_per_tflop_hour("spot"), 4),
+                "ondemand": round(self.price_per_tflop_hour("ondemand"), 4),
+                "priority": round(self.price_per_tflop_hour("priority"), 4),
+            },
+            "provider_rates": {
+                "availability_per_tflop_hr": self.config.availability_fee_per_tflop_hr,
+                "utilization_per_tflop_hr": self.config.utilization_fee_per_tflop_hr,
+            },
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -410,16 +588,22 @@ class HealthMonitor:
 # ---------------------------------------------------------------------------
 
 class MeteringService:
-    """Tracks TFLOP-hours consumed per unit and per user."""
+    """Tracks TFLOP-hours consumed and availability for billing.
+
+    Records two types of events:
+      1. Availability: unit was online for X hours (→ availability fee)
+      2. Utilization: unit delivered X TFLOP-hours (→ utilization fee)
+    """
 
     def __init__(self, pricing: PricingEngine):
         self.pricing = pricing
         self.records: List[MeteringRecord] = []
-        self.unit_totals: Dict[str, float] = defaultdict(float)  # tflop-hours
-        self.user_totals: Dict[str, float] = defaultdict(float)  # USD
+        self.unit_totals: Dict[str, float] = defaultdict(float)
 
-    def record(self, unit_id: str, tflops_delivered: float,
-               duration_seconds: float, memory_gb: float = 0):
+    def record_compute(self, unit_id: str, tflops_delivered: float,
+                       duration_seconds: float, memory_gb: float = 0,
+                       unit_tflops: float = 0, tier: str = "bronze"):
+        """Record actual compute delivery (utilization)."""
         tflop_hours = tflops_delivered * (duration_seconds / 3600.0)
         now = time.time()
         self.records.append(MeteringRecord(
@@ -431,24 +615,32 @@ class MeteringService:
             tflop_hours=tflop_hours,
         ))
         self.unit_totals[unit_id] += tflop_hours
+        # Record in pricing engine
+        self.pricing.record_utilization(unit_id, tflop_hours, tier)
 
-    def get_provider_earnings(self, unit_id: str) -> float:
-        """What a provider has earned."""
-        tflop_hours = self.unit_totals[unit_id]
-        # Providers get 75% of the user price
-        return tflop_hours * self.pricing.BASE_PRICE_PER_TFLOP_HOUR * 0.75
+    def record_availability(self, unit_id: str, unit_tflops: float,
+                            duration_seconds: float, tier: str = "bronze"):
+        """Record time a unit was online (availability)."""
+        hours = duration_seconds / 3600.0
+        self.pricing.record_availability(unit_id, unit_tflops, hours, tier)
+
+    def get_provider_earnings(self, unit_id: str) -> Dict:
+        """Full earnings breakdown for a provider."""
+        return self.pricing.get_earnings(unit_id)
 
     def get_user_cost(self, tflop_hours: float, priority: str = "balanced") -> float:
+        """What a user pays for consumed compute."""
         return tflop_hours * self.pricing.price_per_tflop_hour(priority)
 
     def summary(self) -> Dict:
         total_tflop_hours = sum(self.unit_totals.values())
-        total_revenue = total_tflop_hours * self.pricing.BASE_PRICE_PER_TFLOP_HOUR
+        total_earnings = sum(
+            e.total_earned for e in self.pricing.provider_earnings.values())
         return {
-            "total_tflop_hours": total_tflop_hours,
+            "total_tflop_hours": round(total_tflop_hours, 2),
             "total_records": len(self.records),
-            "providers": len(self.unit_totals),
-            "estimated_revenue": total_revenue,
+            "providers": len(self.pricing.provider_earnings),
+            "total_provider_earnings": round(total_earnings, 4),
         }
 
 
@@ -495,9 +687,13 @@ class Orchestrator:
         unit.utilization = utilization
         unit.memory_used_gb = memory_used_gb
 
-        # Record metering
+        # Record metering: availability (always) + utilization (when busy)
+        tier = self.pricing.get_tier(unit.reputation_score * 100)
+        if dt > 0:
+            self.metering.record_availability(unit_id, unit.tflops, dt, tier)
         if tflops_delivered > 0 and dt > 0:
-            self.metering.record(unit_id, tflops_delivered, dt, memory_used_gb)
+            self.metering.record_compute(
+                unit_id, tflops_delivered, dt, memory_used_gb, unit.tflops, tier)
             unit.session_tflop_hours += tflops_delivered * (dt / 3600.0)
             unit.total_tflop_hours += tflops_delivered * (dt / 3600.0)
 
@@ -819,22 +1015,56 @@ def simulate():
     # Final status
     orch.print_status()
 
-    # Metering summary
-    # Simulate some compute delivery
-    for uid in ["gpu-4090-a", "gpu-4090-b", "gpu-3060-new", "cpu-server"]:
+    # Metering: simulate 1 hour of operation
+    print("\n--- Simulate 1 hour of operation ---")
+    utilization_rates = {
+        "gpu-4090-a": 0.9,   # busy 90% of the time
+        "gpu-4090-b": 0.7,   # busy 70%
+        "gpu-3060-new": 0.5, # busy 50%
+        "cpu-server": 0.2,   # busy 20%
+    }
+
+    for uid, util in utilization_rates.items():
         if uid in orch.units:
             u = orch.units[uid]
-            orch.metering.record(uid, u.tflops * 0.8, 3600)  # 1 hour at 80%
+            tier = orch.pricing.get_tier(95)  # assume gold tier
+            # Record 1 hour of availability (always paid)
+            orch.metering.record_availability(uid, u.tflops, 3600, tier)
+            # Record utilization (only when busy)
+            orch.metering.record_compute(
+                uid, u.tflops * util, 3600, 0, u.tflops, tier)
 
-    print("--- Billing summary ---")
-    for uid in ["gpu-4090-a", "gpu-4090-b", "gpu-3060-new", "cpu-server"]:
-        earnings = orch.metering.get_provider_earnings(uid)
-        tflop_hrs = orch.metering.unit_totals.get(uid, 0)
-        print(f"  {uid:>15s}: {tflop_hrs:.1f} TFLOP-hrs → ${earnings:.2f} earned")
+    print(f"\n  {'Provider':>15s} {'TFLOPS':>7s} {'Util%':>6s} {'Avail$':>8s} "
+          f"{'Util$':>8s} {'Total$':>8s}")
+    print(f"  {'─'*56}")
+    for uid, util in utilization_rates.items():
+        e = orch.metering.get_provider_earnings(uid)
+        u = orch.units.get(uid)
+        tflops = u.tflops if u else 0
+        print(f"  {uid:>15s} {tflops:>7.1f} {util*100:>5.0f}% "
+              f"${e['availability_earned']:>7.4f} "
+              f"${e['utilization_earned']:>7.4f} "
+              f"${e['total_earned']:>7.4f}")
 
     total = orch.metering.summary()
-    print(f"  {'TOTAL':>15s}: {total['total_tflop_hours']:.1f} TFLOP-hrs → "
-          f"${total['estimated_revenue']:.2f} revenue")
+    print(f"\n  Total provider earnings: ${total['total_provider_earnings']:.4f}")
+
+    # Show network economics
+    print("\n--- Network economics (hourly) ---")
+    # Simulate some busy units for the economics calculation
+    for uid, util in utilization_rates.items():
+        if uid in orch.units and util > 0.5:
+            orch.units[uid].status = UnitStatus.BUSY
+    econ = orch.pricing.network_economics(orch.units)
+    print(f"  Network: {econ['total_tflops']} TFLOPS, "
+          f"{econ['utilization']}% utilized")
+    print(f"  User revenue/hr:       ${econ['hourly']['user_revenue']:.2f}")
+    print(f"  Provider avail cost/hr: ${econ['hourly']['provider_availability_cost']:.4f}")
+    print(f"  Provider util cost/hr:  ${econ['hourly']['provider_utilization_cost']:.2f}")
+    print(f"  Platform margin/hr:    ${econ['hourly']['platform_margin']:.2f}")
+    print(f"  User prices: spot=${econ['user_price_per_tflop_hr']['spot']:.4f} "
+          f"ondemand=${econ['user_price_per_tflop_hr']['ondemand']:.4f} "
+          f"priority=${econ['user_price_per_tflop_hr']['priority']:.4f}")
 
     print("\nDone.")
 
